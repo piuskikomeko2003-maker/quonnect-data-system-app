@@ -75,7 +75,12 @@ function isBusinessError(message: string): boolean {
     message.includes('already been used') ||
     message.includes('Invalid registration link') ||
     message.includes('Phone number is required') ||
-    message.includes('Missing event edition')
+    message.includes('Missing event edition') ||
+    message.includes('Select at least one paid day') ||
+    message.includes('no paid days configured') ||
+    message.includes('no payable days configured') ||
+    message.includes('days outside its edition') ||
+    message.includes('do not belong to this edition')
   );
 }
 
@@ -90,6 +95,51 @@ export function extractPaidFields(answers: PaidAnswers): PaidFields {
     amountPaid: Number.isFinite(parsedAmount) ? parsedAmount : 0,
     paymentStatus: answers.payment_status || 'paid',
   };
+}
+
+/**
+ * Fail-closed pre-check before the RPC. The database is still authoritative,
+ * but this prevents a broken/empty link from ever reaching the allocation
+ * function on a multi-day edition (even on a database where the latest
+ * migration has not been applied yet).
+ */
+export async function assertLinkDayScope(
+  supabase: SupabaseClient,
+  token: string,
+  editionId: string
+): Promise<void> {
+  const { data: link, error } = await supabase
+    .from('form_links')
+    .select('edition_id, form_slug, allowed_day_ids')
+    .eq('token', token)
+    .maybeSingle();
+
+  if (error || !link) {
+    throw new Error('Invalid registration link.');
+  }
+  if (link.form_slug !== 'paid_vendor_registration') {
+    throw new Error('Invalid registration link.');
+  }
+  if (link.edition_id !== editionId) {
+    throw new Error('Invalid registration link for this edition.');
+  }
+
+  const allowed = (link.allowed_day_ids || []) as string[];
+  if (allowed.length === 0) {
+    const { data: days, error: dayError } = await supabase
+      .from('edition_days')
+      .select('id')
+      .eq('edition_id', editionId)
+      .limit(2);
+    if (dayError) {
+      throw new Error('Could not verify the paid days for this link. Please retry.');
+    }
+    if ((days || []).length > 1) {
+      throw new Error(
+        'This registration link has no paid days configured. Ask the organiser to generate a new link.'
+      );
+    }
+  }
 }
 
 export function buildTicketData(
@@ -166,13 +216,18 @@ export function buildMultiTicketData(
 }
 
 /**
- * Atomically register a paid vendor and issue exactly one ticket, even under
- * heavy concurrency. Uses the `register_paid_vendor` Postgres function
- * (per-edition advisory lock + monotonic ticket counter). Falls back to a
- * retry-safe batch path only if the function is not deployed.
+ * Atomically register a paid vendor and issue exactly the tickets for the days
+ * stored on the link. The database function locks the link row, validates the
+ * link belongs to this edition, reads `allowed_day_ids`, consumes the link and
+ * allocates tickets in ONE transaction.
  *
- * Idempotent: calling this again for a vendor who already registered for the
- * edition returns their original ticket instead of creating a duplicate.
+ * There is deliberately no client-side "guess the days" fallback: if the
+ * day-aware RPC is unavailable we fail closed instead of issuing a legacy
+ * ticket with an unknown day.
+ *
+ * Idempotent: calling this again for the same link + vendor returns their
+ * original tickets; UNIQUE(registration_id, edition_day_id) prevents two
+ * tickets for the same paid day even under concurrent submissions.
  */
 export async function registerPaidVendorAtomic(
   supabase: SupabaseClient,
@@ -186,8 +241,8 @@ export async function registerPaidVendorAtomic(
   const { token, editionId, editionName, answers } = params;
   const fields = extractPaidFields(answers);
 
-  // New multi-day allocator. Falls back to the legacy RPC below when the
-  // migration has not been applied yet.
+  await assertLinkDayScope(supabase, token, editionId);
+
   const { data: multiData, error: multiError } = await supabase.rpc('register_paid_vendor_multi', {
     p_token: token,
     p_edition_id: editionId,
@@ -200,190 +255,22 @@ export async function registerPaidVendorAtomic(
     p_payment_status: fields.paymentStatus,
   });
 
-  if (!multiError && multiData) {
-    const result = (Array.isArray(multiData) ? multiData[0] : multiData) as MultiRpcResult;
-    if (result && Array.isArray(result.tickets) && result.tickets.length > 0) {
-      return buildMultiTicketData(result, fields, editionName);
-    }
-  }
-
   if (multiError) {
     if (isBusinessError(multiError.message || '')) {
       throw new Error(multiError.message);
     }
-    if (!isMissingRpc(multiError)) {
-      throw new Error(multiError.message || 'Ticket service temporarily unavailable.');
-    }
-  }
-
-  const { data: rpcData, error: rpcError } = await supabase.rpc('register_paid_vendor', {
-    p_token: token,
-    p_edition_id: editionId,
-    p_phone: fields.phone,
-    p_contact_name: fields.contactName,
-    p_business_name: fields.businessName,
-    p_category: fields.category,
-    p_email: fields.email,
-    p_amount_paid: fields.amountPaid,
-    p_payment_status: fields.paymentStatus,
-  });
-
-  if (!rpcError && rpcData) {
-    const row: TicketRow | undefined = Array.isArray(rpcData) ? rpcData[0] : rpcData;
-    if (row && row.ticket_number != null) {
-      return buildTicketData(row, fields, editionName);
-    }
-  }
-
-  if (rpcError) {
-    if (isBusinessError(rpcError.message || '')) {
-      throw new Error(rpcError.message);
-    }
-    if (!isMissingRpc(rpcError)) {
-      throw new Error(rpcError.message || 'Ticket service temporarily unavailable.');
-    }
-  }
-
-  return legacyRegisterPaidVendor(supabase, { token, editionId, editionName, fields });
-}
-
-/**
- * Legacy two-step registration. Only reachable when the atomic function is
- * unavailable. Uniqueness is still guaranteed by the DB indexes on
- * (market_day_id, ticket_number) and (market_day_id, vendor_id); duplicate
- * allocations are detected (23505) and retried.
- */
-async function legacyRegisterPaidVendor(
-  supabase: SupabaseClient,
-  params: {
-    token: string;
-    editionId: string;
-    editionName: string;
-    fields: PaidFields;
-  }
-): Promise<TicketData> {
-  const { token, editionId, editionName, fields } = params;
-
-  const { data: link, error: linkErr } = await supabase
-    .from('form_links')
-    .select('token, expires_at')
-    .eq('token', token)
-    .single();
-
-  if (linkErr || !link) throw new Error('Invalid registration link.');
-
-  const { data: vendor, error: vErr } = await supabase
-    .from('vendors')
-    .upsert(
-      {
-        business_name: fields.businessName || fields.contactName || 'Unknown Vendor',
-        contact_name: fields.contactName,
-        phone: fields.phone,
-        email: fields.email,
-        category: fields.category,
-        is_active: true,
-      },
-      { onConflict: 'phone' }
-    )
-    .select('id')
-    .single();
-
-  if (vErr || !vendor) {
-    throw new Error('Failed to save vendor details: ' + (vErr?.message || 'unknown'));
-  }
-  const vendorId = vendor.id;
-
-  const { data: existingReg } = await supabase
-    .from('vendor_registrations')
-    .select('ticket_number, stall_number, created_at')
-    .eq('market_day_id', editionId)
-    .eq('vendor_id', vendorId)
-    .limit(1);
-
-  if (existingReg && existingReg.length > 0) {
-    return buildTicketData(
-      {
-        ticket_number: existingReg[0].ticket_number,
-        ticket_code: existingReg[0].stall_number,
-        registered_at: existingReg[0].created_at,
-      },
-      fields,
-      editionName
-    );
-  }
-
-  if (link.expires_at && new Date(link.expires_at) <= new Date()) {
-    throw new Error('This registration link has already been used and is closed.');
-  }
-
-  const MAX_ATTEMPTS = 6;
-  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-    // max(ticket_number)+1, not count+1: deleting a row must never make the
-    // next vendor reuse an old public ticket number.
-    const { data: highestRows } = await supabase
-      .from('vendor_registrations')
-      .select('ticket_number')
-      .eq('market_day_id', editionId)
-      .not('ticket_number', 'is', null)
-      .order('ticket_number', { ascending: false })
-      .limit(1);
-
-    const ticketNumber = Number(highestRows?.[0]?.ticket_number || 0) + 1;
-    const ticketCode = formatTicketCode(ticketNumber);
-
-    const { error: insertErr } = await supabase.from('vendor_registrations').insert({
-      market_day_id: editionId,
-      vendor_id: vendorId,
-      amount_paid: fields.amountPaid,
-      payment_status: fields.paymentStatus,
-      stall_number: ticketCode,
-      ticket_number: ticketNumber,
-      notes: `Ticket #${ticketNumber}`,
-    });
-
-    if (!insertErr) {
-      const nowIso = new Date().toISOString();
-      await supabase
-        .from('form_links')
-        .update({
-          expires_at: nowIso,
-          used_at: nowIso,
-          ticket_number: ticketCode,
-          used_by_vendor_id: vendorId,
-        })
-        .eq('token', token);
-
-      return buildTicketData(
-        { ticket_number: ticketNumber, ticket_code: ticketCode, registered_at: nowIso },
-        fields,
-        editionName
+    if (isMissingRpc(multiError)) {
+      throw new Error(
+        'Day-scoped ticket issuance is not available. Apply the latest database migration and retry.'
       );
     }
-
-    if (insertErr.code === '23505') {
-      const { data: raced } = await supabase
-        .from('vendor_registrations')
-        .select('ticket_number, stall_number, created_at')
-        .eq('market_day_id', editionId)
-        .eq('vendor_id', vendorId)
-        .limit(1);
-      if (raced && raced.length > 0) {
-        return buildTicketData(
-          {
-            ticket_number: raced[0].ticket_number,
-            ticket_code: raced[0].stall_number,
-            registered_at: raced[0].created_at,
-          },
-          fields,
-          editionName
-        );
-      }
-      continue;
-    }
-
-    throw new Error('Failed to issue ticket: ' + insertErr.message);
+    throw new Error(multiError.message || 'Ticket service temporarily unavailable.');
   }
 
-  throw new Error('Ticket service is busy. Please retry in a moment.');
-}
+  const result = (Array.isArray(multiData) ? multiData[0] : multiData) as MultiRpcResult | null;
+  if (!result || !Array.isArray(result.tickets) || result.tickets.length === 0) {
+    throw new Error('Ticket service returned no tickets. Please retry.');
+  }
 
+  return buildMultiTicketData(result, fields, editionName);
+}

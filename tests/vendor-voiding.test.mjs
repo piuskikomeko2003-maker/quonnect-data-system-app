@@ -63,13 +63,16 @@ test('ticket rendering rejects voided registrations', () => {
   assert.ok(matches.length >= 2, 'both token and ticket-id paths must reject voided rows');
 });
 
-test('legacy ticket allocation uses max+1, never a row count', () => {
+test('paid registration uses only the atomic day-scoped RPC (no legacy allocator)', () => {
   const api = read('src/app/api/collect/paid-register/route.ts');
   const lib = read('src/lib/paidRegistration.ts');
 
   for (const source of [api, lib]) {
-    assert.match(source, /order\('ticket_number', \{ ascending: false \}\)/);
-    assert.match(source, /Number\(highestRows\?\.\[0\]\?\.ticket_number \|\| 0\) \+ 1/);
+    assert.match(source, /register_paid_vendor_multi/);
     assert.doesNotMatch(source, /\(earlierCount \|\| 0\) \+ 1/);
   }
+  // The unsafe two-step fallback (insert, then separately mark the link used)
+  // was removed; day-scoped issuance must be atomic.
+  assert.doesNotMatch(lib, /legacyRegisterPaidVendor/);
+  assert.doesNotMatch(api, /Legacy fallback/);
 });

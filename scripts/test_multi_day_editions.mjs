@@ -132,15 +132,42 @@ async function cleanup() {
   for (const editionId of created.editions) {
     const { data: regs } = await supabase
       .from('vendor_registrations')
-      .select('vendor_id')
+      .select('id, vendor_id')
       .eq('market_day_id', editionId);
-    const vendorIds = [...new Set((regs || []).map((r) => r.vendor_id))];
+    const regsList = regs || [];
+    const registrationIds = regsList.map((r) => r.id);
+    const vendorIds = [...new Set(regsList.map((r) => r.vendor_id))];
+
+    // Paid registrations are protected from hard deletes so ticket numbers
+    // stay accountable. Release these TEST rows first, then delete them.
+    for (let i = 0; i < registrationIds.length; i += 100) {
+      const { error } = await supabase
+        .from('vendor_registrations')
+        .update({ payment_status: 'pending' })
+        .in('id', registrationIds.slice(i, i + 100));
+      if (error) console.error('Cleanup could not release test registrations:', error.message);
+    }
+
+    const { error: regErr } = await supabase
+      .from('vendor_registrations')
+      .delete()
+      .eq('market_day_id', editionId);
+    if (regErr) console.error('Cleanup could not delete test registrations:', regErr.message);
+
+    // Audit rows reference the registrations; remove them with the tests.
+    for (let i = 0; i < registrationIds.length; i += 200) {
+      await supabase
+        .from('vendor_registration_audit')
+        .delete()
+        .in('registration_id', registrationIds.slice(i, i + 200));
+    }
+
     if (vendorIds.length) {
-      await supabase.from('vendor_registrations').delete().eq('market_day_id', editionId);
       await supabase.from('vendors').delete().in('id', vendorIds);
     }
     await supabase.from('form_links').delete().eq('edition_id', editionId);
-    await supabase.from('market_days').delete().eq('id', editionId);
+    const { error: editionErr } = await supabase.from('market_days').delete().eq('id', editionId);
+    if (editionErr) console.error('Cleanup could not delete test edition:', editionErr.message);
   }
   console.log('Cleanup complete.');
 }

@@ -26,6 +26,7 @@ export interface Market {
   vendorsCount: number;
 }
 import { isTestEdition } from '@/lib/editions';
+import { getPublicAppOrigin } from '@/lib/app-url';
 import {
   fetchEditionDays,
   isTicketDayToday,
@@ -2222,20 +2223,46 @@ export default function Home() {
     const supabase = createClient();
     if (!supabase || !activeEdition?.id) {
       setEditionDays([]);
+      setEditionDaysEditionId(null);
+      setEditionDaysLoading(false);
       setGateDayId('all');
       setSelectedLinkDayIds([]);
       return;
     }
-    fetchEditionDays(supabase, activeEdition.id).then((days) => {
-      if (cancelled) return;
-      setEditionDays(days);
-      // Default the gate list to today's day (or the first day before the
-      // edition starts) so a row only ever has one entry button.
-      const sorted = sortDays(days);
-      const today = sorted.find((d) => isTicketDayToday(d));
-      setGateDayId(sorted.length > 1 ? (today?.id || sorted[0].id) : 'all');
-      setSelectedLinkDayIds(days.map((d) => d.id));
-    });
+
+    // Clear the previous edition's days/selection synchronously. Otherwise a
+    // link or quick-entry submit fired while the new days are still loading can
+    // use day IDs from the edition the admin just switched away from.
+    setEditionDays([]);
+    setEditionDaysEditionId(null);
+    setEditionDaysLoading(true);
+    setGateDayId('all');
+    setSelectedLinkDayIds([]);
+
+    fetchEditionDays(supabase, activeEdition.id)
+      .then((days) => {
+        if (cancelled) return;
+        setEditionDays(days);
+        setEditionDaysEditionId(activeEdition.id);
+        setEditionDaysLoading(false);
+        // Default the gate list to today's day (or the first day before the
+        // edition starts) so a row only ever has one entry button.
+        const sorted = sortDays(days);
+        const today = sorted.find((d) => isTicketDayToday(d));
+        setGateDayId(sorted.length > 1 ? (today?.id || sorted[0].id) : 'all');
+        // Start with NO days selected. On a multi-day edition the operator
+        // must explicitly choose the paid day(s); a default of "all days" is
+        // how a one-day link could silently become a two-day link.
+        setSelectedLinkDayIds([]);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setEditionDays([]);
+        setEditionDaysEditionId(null);
+        setEditionDaysLoading(false);
+        setSelectedLinkDayIds([]);
+      });
+
     return () => {
       cancelled = true;
     };
@@ -2436,8 +2463,11 @@ export default function Home() {
   const [generatedLinkSlug, setGeneratedLinkSlug] = useState('');
   const [copiedText, setCopiedText] = useState(false);
 
-  // Multi-day edition state
+  // Multi-day edition state. `editionDaysEditionId` proves that the day list
+  // and selection below belong to the CURRENT edition, not a previous one.
   const [editionDays, setEditionDays] = useState<EditionDay[]>([]);
+  const [editionDaysEditionId, setEditionDaysEditionId] = useState<string | null>(null);
+  const [editionDaysLoading, setEditionDaysLoading] = useState(false);
   const [selectedLinkDayIds, setSelectedLinkDayIds] = useState<string[]>([]);
   const [linkBatchCount, setLinkBatchCount] = useState(1);
 
@@ -2701,6 +2731,17 @@ export default function Home() {
     if (!activeEdition) {
       addToast("Please select an active event edition first!", "error");
       throw new Error("No active edition");
+    }
+
+    // Never submit a day selection that belongs to a previous edition or has
+    // not finished loading for this edition.
+    if (editionDaysLoading || editionDaysEditionId !== activeEdition.id) {
+      addToast("Event days are still loading. Please try again in a moment.", "error");
+      throw new Error("Edition days not ready");
+    }
+    if (editionDays.length === 0) {
+      addToast("No event days are configured for this edition.", "error");
+      throw new Error("No event days configured");
     }
 
     try {
@@ -3212,37 +3253,45 @@ export default function Home() {
       return;
     }
 
+    const isPaid = template.slug === 'paid_vendor_registration';
+    if (isPaid && (editionDaysLoading || editionDaysEditionId !== activeEdition.id)) {
+      addToast("Event days are still loading. Please try again in a moment.", "error");
+      return;
+    }
+    if (isPaid && editionDays.length === 0) {
+      addToast("No event days are configured for this edition.", "error");
+      return;
+    }
+    const allowedDayIds = isPaid && editionDays.length > 1
+      ? sortDays(editionDays).map((day) => day.id).filter((id) => selectedLinkDayIds.includes(id))
+      : [];
+    if (isPaid && editionDays.length > 1 && allowedDayIds.length === 0) {
+      addToast("Choose at least one paid day for this vendor.", "error");
+      return;
+    }
+
     try {
       const supabase = createClient();
       if (!supabase) throw new Error("Client not initialized");
 
       const token = crypto.randomUUID();
-      const baseUrl = window.location.origin;
+      const baseUrl = getPublicAppOrigin();
       const linkUrl = `${baseUrl}/collect/${token}`;
 
       const linkPayload: Record<string, unknown> = {
         token,
         form_slug: template.slug,
         edition_id: activeEdition.id,
-        is_single_use: template.slug === 'paid_vendor_registration',
+        is_single_use: isPaid,
       };
-
-      try {
-        const { error: linkError } = await supabase
-          .from('form_links')
-          .insert(linkPayload);
-        if (linkError && (linkError.code === '42703' || linkError.message?.includes('is_single_use'))) {
-          delete linkPayload.is_single_use;
-          const { error: fallbackError } = await supabase.from('form_links').insert(linkPayload);
-          if (fallbackError) throw fallbackError;
-        } else if (linkError) {
-          throw linkError;
-        }
-      } catch {
-        delete linkPayload.is_single_use;
-        const { error: fallbackError } = await supabase.from('form_links').insert(linkPayload);
-        if (fallbackError) throw fallbackError;
+      if (isPaid && allowedDayIds.length > 0) {
+        linkPayload.allowed_day_ids = allowedDayIds;
       }
+
+      const { error: linkError } = await supabase
+        .from('form_links')
+        .insert(linkPayload);
+      if (linkError) throw linkError;
 
       setGeneratedLinkUrl(linkUrl);
       setGeneratedLinkPass(activeEdition.name);
@@ -3270,20 +3319,31 @@ export default function Home() {
       return;
     }
 
+    const isPaid = slug === 'paid_vendor_registration';
+    if (isPaid && (editionDaysLoading || editionDaysEditionId !== activeEdition.id)) {
+      addToast("Event days are still loading. Please try again in a moment.", "error");
+      return;
+    }
+    if (isPaid && editionDays.length === 0) {
+      addToast("No event days are configured for this edition.", "error");
+      return;
+    }
+
     try {
       const supabase = createClient();
       if (!supabase) throw new Error("Client not initialized");
 
-      const isPaid = slug === 'paid_vendor_registration';
       // Multi-day paid links must explicitly say which days were paid for.
-      const allowedDayIds = isPaid && editionDays.length > 1 ? selectedLinkDayIds : [];
+      const allowedDayIds = isPaid && editionDays.length > 1
+        ? sortDays(editionDays).map((day) => day.id).filter((id) => selectedLinkDayIds.includes(id))
+        : [];
       if (isPaid && editionDays.length > 1 && allowedDayIds.length === 0) {
         addToast("Choose at least one paid day for this vendor.", "error");
         return;
       }
 
       const count = isPaid ? Math.max(1, Math.min(50, Number(linkBatchCount) || 1)) : 1;
-      const baseUrl = window.location.origin;
+      const baseUrl = getPublicAppOrigin();
       const urls: string[] = [];
 
       for (let i = 0; i < count; i++) {
@@ -3296,20 +3356,12 @@ export default function Home() {
           is_single_use: isPaid,
         };
         if (isPaid && allowedDayIds.length > 0) {
+          // Never strip this column as a "fallback": an unscoped paid link can
+          // otherwise issue a ticket for a day the vendor did not buy.
           linkPayload.allowed_day_ids = allowedDayIds;
         }
 
-        let { error: linkError } = await supabase.from('form_links').insert(linkPayload);
-        if (linkError && (
-          linkError.code === '42703' ||
-          linkError.message?.includes('is_single_use') ||
-          linkError.message?.includes('allowed_day_ids')
-        )) {
-          delete linkPayload.is_single_use;
-          delete linkPayload.allowed_day_ids;
-          const retry = await supabase.from('form_links').insert(linkPayload);
-          linkError = retry.error;
-        }
+        const { error: linkError } = await supabase.from('form_links').insert(linkPayload);
         if (linkError) throw linkError;
       }
 

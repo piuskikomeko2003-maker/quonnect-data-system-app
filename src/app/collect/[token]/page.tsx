@@ -987,9 +987,15 @@ export default function CollectPage() {
 
   const config = FORM_CONFIG[linkData.form_slug];
   const allowedDayIds = linkData.allowed_day_ids || [];
-  const assignedDays = editionDays.filter(
-    (d) => allowedDayIds.length === 0 || allowedDayIds.includes(d.id)
-  );
+  // Empty day scope is only valid when the edition really has one day. On a
+  // multi-day edition it is a broken/link-without-days case: fail closed rather
+  // than silently showing every day.
+  const assignedDays =
+    allowedDayIds.length === 0 && editionDays.length > 1
+      ? []
+      : editionDays.filter(
+          (d) => allowedDayIds.length === 0 || allowedDayIds.includes(d.id)
+        );
   const assignedPassLabel =
     linkData.form_slug === 'paid_vendor_registration' && assignedDays.length > 0
       ? passSummary(assignedDays)

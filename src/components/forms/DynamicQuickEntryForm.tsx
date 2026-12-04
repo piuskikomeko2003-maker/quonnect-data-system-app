@@ -170,6 +170,9 @@ export const DynamicQuickEntryForm: React.FC<DynamicQuickEntryFormProps> = ({
   const [loading, setLoading] = useState(!cachedData);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  // Synchronous guard: `submitting` state does not update until React re-renders,
+  // so two fast taps can both enter handleSubmit before the button disables.
+  const submittingRef = useRef(false);
   const [copiedTicket, setCopiedTicket] = useState(false);
   const [downloadingImage, setDownloadingImage] = useState(false);
   const [downloadingAll, setDownloadingAll] = useState(false);
@@ -754,6 +757,7 @@ export const DynamicQuickEntryForm: React.FC<DynamicQuickEntryFormProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeEdition) return;
+    if (submittingRef.current) return;
 
     const errors: string[] = [];
     questions.filter(q => isQuestionVisible(q)).forEach(q => {
@@ -767,6 +771,7 @@ export const DynamicQuickEntryForm: React.FC<DynamicQuickEntryFormProps> = ({
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     setSyncFeedback(null);
     try {
@@ -820,6 +825,7 @@ export const DynamicQuickEntryForm: React.FC<DynamicQuickEntryFormProps> = ({
         console.warn('Submit error:', errMsg);
       }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
