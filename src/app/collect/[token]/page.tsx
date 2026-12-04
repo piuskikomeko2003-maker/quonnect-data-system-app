@@ -2,9 +2,8 @@
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useParams } from 'next/navigation';
-import { createClient } from '@/lib/supabase/client';
+import { createPublicClient } from '@/lib/supabase/client';
 import {
-  db,
   saveSubmission,
   getPendingSubmissions,
   getSubmissionCounts,
@@ -18,6 +17,12 @@ import { Users, Database, Footprints, Loader2, AlertCircle, WifiOff, CloudOff, R
 import { registerPaidVendorAtomic } from '@/lib/paidRegistration';
 import { buildVendorPrefill, findVendorByPhone } from '@/lib/vendorLookup';
 import { fetchEditionDays, passSummary, dayDateLabel, dayLabel, type EditionDay } from '@/lib/editionDays';
+import { errorMessage, fetchWithTimeout, isTimeoutError, withTimeout } from '@/lib/async';
+import { safeStorageJsonGet, safeStorageJsonSet } from '@/lib/safeStorage';
+
+const SYNC_TIMEOUT_MS = 15_000;
+/** Absolute upper bound for the initial link load, even if a query hangs. */
+const LOAD_WATCHDOG_MS = 20_000;
 
 interface LinkData {
   token: string;
@@ -63,22 +68,30 @@ const FORM_CONFIG: Record<string, {
 
 const globalFormMetaCache: Record<string, { formId: string; questions: any[] }> = {};
 
-async function fetchFormMetaCached(supabase: NonNullable<ReturnType<typeof createClient>>, slug: string) {
+async function fetchFormMetaCached(supabase: NonNullable<ReturnType<typeof createPublicClient>>, slug: string) {
   if (globalFormMetaCache[slug]) return globalFormMetaCache[slug];
   if (!supabase) throw new Error('Client not initialized');
-  const { data: formData, error: fErr } = await supabase
-    .from('forms')
-    .select('id')
-    .eq('slug', slug)
-    .single();
+  const { data: formData, error: fErr } = await withTimeout(
+    supabase
+      .from('forms')
+      .select('id')
+      .eq('slug', slug)
+      .single(),
+    SYNC_TIMEOUT_MS,
+    'Loading form definition'
+  );
 
   if (fErr || !formData) throw new Error(`Form not found: ${slug}`);
   const formId = formData.id;
 
-  const { data: questions } = await supabase
-    .from('survey_questions')
-    .select('id, csv_column, question_text, question_type, is_required, options, sort_order, section_id')
-    .eq('form_id', formId);
+  const { data: questions } = await withTimeout(
+    supabase
+      .from('survey_questions')
+      .select('id, csv_column, question_text, question_type, is_required, options, sort_order, section_id')
+      .eq('form_id', formId),
+    SYNC_TIMEOUT_MS,
+    'Loading form questions'
+  );
 
   const result = { formId, questions: (questions || []) as any[] };
   globalFormMetaCache[slug] = result;
@@ -91,6 +104,8 @@ export default function CollectPage() {
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [linkData, setLinkData] = useState<LinkData | null>(null);
   const [edition, setEdition] = useState<EditionData | null>(null);
   const [editionDays, setEditionDays] = useState<EditionDay[]>([]);
@@ -145,43 +160,74 @@ export default function CollectPage() {
 
   const syncPendingSubmissions = useCallback(async (showFeedback = false) => {
     if (!token) return;
-    const supabase = createClient();
-    if (!supabase) return;
 
-    const pending = await getPendingSubmissions(token);
-    if (pending.length === 0) {
-      setPendingSubmissions([]);
-      return;
+    if (showFeedback) {
+      setSyncing(true);
+      setSyncError(null);
     }
 
-    setPendingSubmissions(pending);
-
-    const currentLinkData = linkDataRef.current;
-    const currentEdition = editionRef.current;
-    if (!currentLinkData || !currentEdition) return;
-
-    if (showFeedback) setSyncing(true);
-
-    let synced = false;
-    for (const sub of pending) {
-      try {
-        await replaySubmission(supabase, sub, currentEdition, currentLinkData);
-        await markSynced(sub.id);
-        synced = true;
-      } catch (err) {
-        console.error('Sync retry failed for submission:', sub.id, err);
+    try {
+      const supabase = createPublicClient();
+      if (!supabase) {
+        if (showFeedback) setSyncError('Could not connect. Please retry.');
+        return;
       }
-    }
 
-    if (synced) {
-      const counts = await getSubmissionCounts(token);
-      setSyncCounts(counts);
-      setRunningCount(c => c);
-      const remaining = await getPendingSubmissions(token);
-      setPendingSubmissions(remaining);
-    }
+      const pending = await getPendingSubmissions(token);
+      if (pending.length === 0) {
+        setPendingSubmissions([]);
+        return;
+      }
 
-    if (showFeedback) setSyncing(false);
+      setPendingSubmissions(pending);
+
+      const currentLinkData = linkDataRef.current;
+      const currentEdition = editionRef.current;
+      if (!currentLinkData || !currentEdition) {
+        if (showFeedback) {
+          setSyncError('The form is still loading. Please wait a moment and retry.');
+        }
+        return;
+      }
+
+      let synced = false;
+      let lastFailure: unknown = null;
+      for (const sub of pending) {
+        try {
+          await withTimeout(
+            replaySubmission(supabase, sub, currentEdition, currentLinkData),
+            SYNC_TIMEOUT_MS,
+            'Synchronizing entry'
+          );
+          await markSynced(sub.id);
+          synced = true;
+        } catch (err) {
+          lastFailure = err;
+          console.error('Sync retry failed for submission:', sub.id, err);
+        }
+      }
+
+      if (synced) {
+        const counts = await getSubmissionCounts(token);
+        setSyncCounts(counts);
+        setRunningCount(c => c);
+        const remaining = await getPendingSubmissions(token);
+        setPendingSubmissions(remaining);
+      }
+
+      if (showFeedback && lastFailure) {
+        setSyncError(
+          `Some entries could not sync: ${errorMessage(lastFailure, 'please retry')}.`
+        );
+      }
+    } catch (err) {
+      console.error('Sync failed:', err);
+      if (showFeedback) {
+        setSyncError(`Synchronization failed: ${errorMessage(err, 'please retry')}.`);
+      }
+    } finally {
+      if (showFeedback) setSyncing(false);
+    }
   }, [token]);
 
   useEffect(() => {
@@ -218,16 +264,24 @@ export default function CollectPage() {
 
   const retrySingleSubmission = useCallback(async (submission: Submission) => {
     if (!token) return;
-    const supabase = createClient();
-    if (!supabase) return;
-
-    const currentLinkData = linkDataRef.current;
-    const currentEdition = editionRef.current;
-    if (!currentLinkData || !currentEdition) return;
 
     setSyncing(true);
+    setSyncError(null);
     try {
-      await replaySubmission(supabase, submission, currentEdition, currentLinkData);
+      const supabase = createPublicClient();
+      if (!supabase) throw new Error('Could not connect to the server.');
+
+      const currentLinkData = linkDataRef.current;
+      const currentEdition = editionRef.current;
+      if (!currentLinkData || !currentEdition) {
+        throw new Error('The form is still loading. Please wait and retry.');
+      }
+
+      await withTimeout(
+        replaySubmission(supabase, submission, currentEdition, currentLinkData),
+        SYNC_TIMEOUT_MS,
+        'Synchronizing entry'
+      );
       await markSynced(submission.id);
       const counts = await getSubmissionCounts(token);
       setSyncCounts(counts);
@@ -236,6 +290,7 @@ export default function CollectPage() {
       setPendingSubmissions(remaining);
     } catch (err) {
       console.error('Retry single failed:', err);
+      setSyncError(`Could not sync this entry: ${errorMessage(err, 'please retry')}.`);
     } finally {
       setSyncing(false);
     }
@@ -247,9 +302,27 @@ export default function CollectPage() {
 
   useEffect(() => {
     if (!token) return;
-    getSubmissionCounts(token).then(setSyncCounts);
-    getPendingSubmissions(token).then(setPendingSubmissions);
+    getSubmissionCounts(token).then(setSyncCounts).catch(() => {});
+    getPendingSubmissions(token).then(setPendingSubmissions).catch(() => {});
   }, [token, runningCount]);
+
+  // Absolute watchdog: no matter which promise stalls, the loading screen ends.
+  const loadingRef = useRef(loading);
+  useEffect(() => {
+    loadingRef.current = loading;
+  }, [loading]);
+
+  useEffect(() => {
+    if (!token) return;
+    const timer = setTimeout(() => {
+      if (!loadingRef.current) return;
+      setLoading(false);
+      setError(
+        'This form took too long to load. Check your connection and tap Retry.'
+      );
+    }, LOAD_WATCHDOG_MS);
+    return () => clearTimeout(timer);
+  }, [token, loadAttempt]);
 
   useEffect(() => {
     if (!token) return;
@@ -258,23 +331,31 @@ export default function CollectPage() {
       setLoading(true);
       setError(null);
       try {
-        const supabase = createClient();
+        const supabase = createPublicClient();
         if (!supabase) throw new Error('Client not initialized');
 
         let linkResult: any = null;
         let linkErr: any = null;
-        const richLink = await supabase
-          .from('form_links')
-          .select('token, form_slug, edition_id, expires_at, allowed_day_ids')
-          .eq('token', token)
-          .single();
+        const richLink = await withTimeout(
+          supabase
+            .from('form_links')
+            .select('token, form_slug, edition_id, expires_at, allowed_day_ids')
+            .eq('token', token)
+            .single(),
+          SYNC_TIMEOUT_MS,
+          'Loading registration link'
+        );
         if (richLink.error) {
           // Pre-migration fallback: the column does not exist yet.
-          const basicLink = await supabase
-            .from('form_links')
-            .select('token, form_slug, edition_id, expires_at')
-            .eq('token', token)
-            .single();
+          const basicLink = await withTimeout(
+            supabase
+              .from('form_links')
+              .select('token, form_slug, edition_id, expires_at')
+              .eq('token', token)
+              .single(),
+            SYNC_TIMEOUT_MS,
+            'Loading registration link'
+          );
           linkResult = basicLink.data;
           linkErr = basicLink.error;
         } else {
@@ -300,9 +381,8 @@ export default function CollectPage() {
           // device sees the "link already redeemed" screen and can never
           // register again with this token.
           try {
-            const saved = localStorage.getItem(`ticket_${token}`);
-            if (saved) {
-              const parsed = JSON.parse(saved);
+            const parsed = safeStorageJsonGet<any>(`ticket_${token}`);
+            if (parsed) {
               setExistingTicketData(parsed);
               setSuccessState({
                 show: true,
@@ -315,14 +395,18 @@ export default function CollectPage() {
 
           // Fetch edition data so the ticket header renders nicely. Run both
           // lookups together — they do not depend on each other.
-          const [{ data: editionData }, days] = await Promise.all([
-            supabase
-              .from('market_days')
-              .select('id, name')
-              .eq('id', linkResult.edition_id)
-              .single(),
-            fetchEditionDays(supabase, linkResult.edition_id),
-          ]);
+          const [{ data: editionData }, days] = await withTimeout(
+            Promise.all([
+              supabase
+                .from('market_days')
+                .select('id, name')
+                .eq('id', linkResult.edition_id)
+                .single(),
+              fetchEditionDays(supabase, linkResult.edition_id),
+            ]),
+            SYNC_TIMEOUT_MS,
+            'Loading event details'
+          );
           if (editionData) setEdition(editionData);
           setEditionDays(days);
 
@@ -335,14 +419,18 @@ export default function CollectPage() {
 
         // Fetch the edition header and its days concurrently instead of
         // stacking two round trips before the form can render.
-        const [editionResult, days] = await Promise.all([
-          supabase
-            .from('market_days')
-            .select('id, name')
-            .eq('id', linkResult.edition_id)
-            .single(),
-          fetchEditionDays(supabase, linkResult.edition_id),
-        ]);
+        const [editionResult, days] = await withTimeout(
+          Promise.all([
+            supabase
+              .from('market_days')
+              .select('id, name')
+              .eq('id', linkResult.edition_id)
+              .single(),
+            fetchEditionDays(supabase, linkResult.edition_id),
+          ]),
+          SYNC_TIMEOUT_MS,
+          'Loading event details'
+        );
 
         const { data: editionData, error: edErr } = editionResult;
         if (edErr || !editionData) {
@@ -364,7 +452,7 @@ export default function CollectPage() {
           question_logic: [],
           section_logic: [],
           prefill_defaults: {},
-        });
+        }).catch(() => {});
       } catch (err: unknown) {
         const isNetworkError =
           err instanceof TypeError ||
@@ -382,12 +470,11 @@ export default function CollectPage() {
             setEdition(cached.edition as EditionData);
             setUsingCachedData(true);
             setCachedFormData(cached);
-            setLoading(false);
             return;
           }
-          setError('No connection — no cached version of this form available. Please connect to the internet to load this form for the first time.');
+          setError('No connection — no cached version of this form available. Please connect to the internet and tap Retry.');
         } else {
-          setError(err instanceof Error ? err.message : 'Failed to load link');
+          setError(errorMessage(err, 'Failed to load link'));
         }
       } finally {
         setLoading(false);
@@ -395,7 +482,7 @@ export default function CollectPage() {
     };
 
     fetchLink();
-  }, [token]);
+  }, [token, loadAttempt]);
 
   const handleFormDataCached = useCallback(
     (data: {
@@ -423,21 +510,25 @@ export default function CollectPage() {
         question_logic: data.questionRules,
         section_logic: data.sectionRules,
         prefill_defaults: data.prefillDefaults || {},
-      });
+      }).catch(() => {});
     },
     [token, linkData, edition]
   );
 
   const handlePhoneLookup = useCallback(async (phone: string): Promise<{ data: Record<string, string>; autofilledFields: string[] } | null> => {
     try {
-      const supabase = createClient();
+      const supabase = createPublicClient();
       if (!supabase) return null;
 
       // Shared with admin quick entry. Finds the vendor regardless of whether
       // the paid registration stored 0746..., 746... or +256746..., prefers the
       // profile registered for this edition, and reuses the vendor's most
       // recent survey answers (current edition first, then past editions).
-      const prefill = await buildVendorPrefill(supabase, phone, edition?.id ?? null);
+      const prefill = await withTimeout(
+        buildVendorPrefill(supabase, phone, edition?.id ?? null),
+        SYNC_TIMEOUT_MS,
+        'Looking up vendor'
+      );
 
       if (!prefill.vendorId) return null;
       return {
@@ -454,9 +545,7 @@ export default function CollectPage() {
       if (!edition) throw new Error('No edition');
 
       const applyTicket = (ticketData: any) => {
-        try {
-          localStorage.setItem(`ticket_${token}`, JSON.stringify(ticketData));
-        } catch {}
+        safeStorageJsonSet(`ticket_${token}`, ticketData);
         setRunningCount(c => c + 1);
         setSuccessState({
           show: true,
@@ -473,19 +562,28 @@ export default function CollectPage() {
 
       // 1. Prefer the atomic server-side endpoint (service role).
       try {
-        const res = await fetch('/api/collect/paid-register', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            token,
-            edition_id: edition.id,
-            edition_name: edition.name,
-            answers,
-            submission_id: submissionId,
-          }),
-        });
+        const res = await fetchWithTimeout(
+          '/api/collect/paid-register',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              token,
+              edition_id: edition.id,
+              edition_name: edition.name,
+              answers,
+              submission_id: submissionId,
+            }),
+          },
+          SYNC_TIMEOUT_MS,
+          'Registering vendor'
+        );
 
-        const data = await res.json().catch(() => ({} as any));
+        const data = await withTimeout(
+          res.json().catch(() => ({} as any)),
+          SYNC_TIMEOUT_MS,
+          'Reading registration response'
+        );
         if (res.ok && data.success && data.ticketData) {
           return applyTicket(data.ticketData);
         }
@@ -499,21 +597,26 @@ export default function CollectPage() {
           apiErr instanceof TypeError ||
           msg.includes('fetch') ||
           msg.includes('network') ||
-          msg.includes('Failed to fetch');
+          msg.includes('Failed to fetch') ||
+          msg.includes('timed out');
         if (!isNetwork) throw apiErr;
       }
 
       // 2. Client-side atomic fallback: same DB function, so concurrency and
       //    idempotency guarantees hold even when the API route is unreachable.
-      const supabase = createClient();
+      const supabase = createPublicClient();
       if (!supabase) throw new Error('Client not initialized');
 
-      const ticketData = await registerPaidVendorAtomic(supabase, {
-        token,
-        editionId: edition.id,
-        editionName: edition.name,
-        answers,
-      });
+      const ticketData = await withTimeout(
+        registerPaidVendorAtomic(supabase, {
+          token,
+          editionId: edition.id,
+          editionName: edition.name,
+          answers,
+        }),
+        SYNC_TIMEOUT_MS,
+        'Issuing ticket'
+      );
 
       return applyTicket(ticketData);
     },
@@ -526,7 +629,7 @@ export default function CollectPage() {
 
       const responseId = submissionId || crypto.randomUUID();
 
-      const supabase = createClient();
+      const supabase = createPublicClient();
       if (!supabase) throw new Error('Client not initialized');
 
       const phone = answers.phone || answers.phone_number || '';
@@ -534,24 +637,32 @@ export default function CollectPage() {
 
       // Resolve the vendor with the same tolerant phone matching used by the
       // form lookup, so a paid vendor is never duplicated as a new vendor.
-      const matchedVendor = await findVendorByPhone(supabase, phone, edition.id);
+      const matchedVendor = await withTimeout(
+        findVendorByPhone(supabase, phone, edition.id),
+        SYNC_TIMEOUT_MS,
+        'Matching vendor'
+      );
 
       let vendorId: string;
       if (matchedVendor) {
         vendorId = matchedVendor.id;
       } else {
         const businessName = answers.business_name || '';
-        const { data: newVendor, error: vErr } = await supabase
-          .from('vendors')
-          .insert({
-            business_name: businessName || contactName || 'Unknown Vendor',
-            contact_name: contactName,
-            phone,
-            email: answers.email || '',
-            category: answers.business_category || '',
-            is_active: true,
-          })
-          .select();
+        const { data: newVendor, error: vErr } = await withTimeout(
+          supabase
+            .from('vendors')
+            .insert({
+              business_name: businessName || contactName || 'Unknown Vendor',
+              contact_name: contactName,
+              phone,
+              email: answers.email || '',
+              category: answers.business_category || '',
+              is_active: true,
+            })
+            .select(),
+          SYNC_TIMEOUT_MS,
+          'Creating vendor'
+        );
         if (vErr || !newVendor || newVendor.length === 0) {
           throw new Error('Failed to create vendor: ' + (vErr?.message || 'unknown'));
         }
@@ -585,7 +696,11 @@ export default function CollectPage() {
           snapshotPayload.form_schema_snapshot = questionSnapshot;
         }
 
-        const { error: resError } = await supabase.from('survey_responses').insert(snapshotPayload);
+        const { error: resError } = await withTimeout(
+          supabase.from('survey_responses').insert(snapshotPayload),
+          SYNC_TIMEOUT_MS,
+          'Saving response'
+        );
         if (resError && resError.code === '23505') {
           // duplicate key — already exists
         } else if (resError) {
@@ -597,15 +712,19 @@ export default function CollectPage() {
           (typeof snapshotErr?.message === 'string' &&
             snapshotErr.message.includes('form_schema_snapshot'));
         if (isColumnMissing) {
-          const { error: fallbackErr } = await supabase.from('survey_responses').insert({
-            id: responseId,
-            form_id: formId,
-            context_type: 'market_day',
-            context_id: edition.id,
-            vendor_id: vendorId,
-            source: 'link',
-            submitted_at: new Date().toISOString(),
-          });
+          const { error: fallbackErr } = await withTimeout(
+            supabase.from('survey_responses').insert({
+              id: responseId,
+              form_id: formId,
+              context_type: 'market_day',
+              context_id: edition.id,
+              vendor_id: vendorId,
+              source: 'link',
+              submitted_at: new Date().toISOString(),
+            }),
+            SYNC_TIMEOUT_MS,
+            'Saving response'
+          );
           if (fallbackErr && fallbackErr.code === '23505') {
             // duplicate — already exists
           } else if (fallbackErr) {
@@ -629,7 +748,11 @@ export default function CollectPage() {
           }
         }
         if (answersToInsert.length > 0) {
-          const { error: ansErr } = await supabase.from('survey_answers').insert(answersToInsert);
+          const { error: ansErr } = await withTimeout(
+            supabase.from('survey_answers').insert(answersToInsert),
+            SYNC_TIMEOUT_MS,
+            'Saving answers'
+          );
           if (ansErr && ansErr.code === '23505') {
             // duplicate — already synced
           } else if (ansErr) {
@@ -649,7 +772,11 @@ export default function CollectPage() {
         age: answers.age ? parseInt(answers.age) : null,
         recorded_at: new Date().toISOString(),
       };
-      const { error: walkErr } = await supabase.from('walkins').insert(walkinPayload);
+      const { error: walkErr } = await withTimeout(
+        supabase.from('walkins').insert(walkinPayload),
+        SYNC_TIMEOUT_MS,
+        'Saving walk-in'
+      );
       if (walkErr && walkErr.code !== '23505') {
         console.error('Auto-walkin insert failed:', walkErr);
       }
@@ -675,7 +802,7 @@ export default function CollectPage() {
 
       const walkinId = submissionId || crypto.randomUUID();
 
-      const supabase = createClient();
+      const supabase = createPublicClient();
       if (!supabase) throw new Error('Client not initialized');
 
       const fullName = answers.full_name || 'Anonymous Visitor';
@@ -684,16 +811,20 @@ export default function CollectPage() {
       const businessType = answers.business_type || '';
       const age = answers.age ? parseInt(answers.age) : null;
 
-      const { error: walkinErr } = await supabase.from('walkins').insert({
-        id: walkinId,
-        market_day_id: edition.id,
-        full_name: fullName,
-        phone,
-        email,
-        business_type: businessType,
-        age,
-        recorded_at: new Date().toISOString(),
-      });
+      const { error: walkinErr } = await withTimeout(
+        supabase.from('walkins').insert({
+          id: walkinId,
+          market_day_id: edition.id,
+          full_name: fullName,
+          phone,
+          email,
+          business_type: businessType,
+          age,
+          recorded_at: new Date().toISOString(),
+        }),
+        SYNC_TIMEOUT_MS,
+        'Saving walk-in'
+      );
 
       if (walkinErr && walkinErr.code === '23505') {
         // duplicate key — already synced
@@ -732,20 +863,37 @@ export default function CollectPage() {
         created_at: new Date(),
       };
 
-      await saveSubmission(submission);
+      try {
+        await saveSubmission(submission);
+      } catch (storageError) {
+        // db.ts already falls back to memory; this is a last line of defence.
+        console.warn('Local save failed:', storageError);
+      }
       setSyncCounts(await getSubmissionCounts(token));
 
       try {
         let result: { synced: boolean; message?: string; name?: string };
         switch (linkData.form_slug) {
           case 'paid_vendor_registration':
-            result = await handlePaidSubmit(answers, submissionId);
+            result = await withTimeout(
+              handlePaidSubmit(answers, submissionId),
+              SYNC_TIMEOUT_MS,
+              'Registering vendor'
+            );
             break;
           case 'vendor_data_collection':
-            result = await handleCollectionSubmit(answers, submissionId);
+            result = await withTimeout(
+              handleCollectionSubmit(answers, submissionId),
+              SYNC_TIMEOUT_MS,
+              'Saving collection sheet'
+            );
             break;
           case 'walkin_registration':
-            result = await handleWalkinSubmit(answers, submissionId);
+            result = await withTimeout(
+              handleWalkinSubmit(answers, submissionId),
+              SYNC_TIMEOUT_MS,
+              'Saving walk-in'
+            );
             break;
           default:
             throw new Error('Unknown form');
@@ -754,16 +902,21 @@ export default function CollectPage() {
         await markSynced(submissionId);
         setSyncCounts(await getSubmissionCounts(token));
         setPendingSubmissions(await getPendingSubmissions(token));
+        setSyncError(null);
         return result;
       } catch (err: unknown) {
         setSyncCounts(await getSubmissionCounts(token));
         setPendingSubmissions(await getPendingSubmissions(token));
+        const message = errorMessage(err, '');
         const isNetworkError =
           err instanceof TypeError ||
+          isTimeoutError(err) ||
           (err instanceof Error &&
             (err.message.includes('fetch') ||
               err.message.includes('network') ||
-              err.message.includes('Failed to fetch')));
+              err.message.includes('Failed to fetch') ||
+              err.message.includes('Load failed') ||
+              message.includes('timed out')));
         if (isNetworkError) {
           const name =
             answers.contact_name || answers.full_name || answers.name || '';
@@ -810,10 +963,22 @@ export default function CollectPage() {
 
   if (error) {
     return (
-      <div className="min-h-dvh bg-bg flex flex-col items-center justify-center space-y-4 p-6">
+      <div className="min-h-dvh bg-bg flex flex-col items-center justify-center space-y-4 p-6 text-center">
         <AlertCircle className="w-10 h-10 text-red" />
         <h2 className="text-sm font-bold text-text-primary">Link Error</h2>
         <p className="text-xs text-text-secondary text-center max-w-md">{error}</p>
+        <button
+          type="button"
+          onClick={() => {
+            setError(null);
+            setLoading(true);
+            setLoadAttempt((attempt) => attempt + 1);
+          }}
+          className="mt-2 inline-flex items-center gap-2 rounded-md bg-accent px-4 py-2 text-xs font-bold text-white cursor-pointer"
+        >
+          <RefreshCw className="w-4 h-4" />
+          Retry
+        </button>
       </div>
     );
   }
@@ -889,6 +1054,26 @@ export default function CollectPage() {
             <WifiOff className="w-3 h-3" />
             Using cached form — data will sync when back online
           </p>
+        </div>
+      )}
+
+      {syncError && (
+        <div className="bg-red/10 border-b border-red/20 px-4 sm:px-6 py-2">
+          <div className="max-w-[560px] mx-auto flex flex-wrap items-center justify-between gap-2">
+            <p className="text-[10px] text-red font-medium flex items-center gap-1.5">
+              <AlertCircle className="w-3 h-3 shrink-0" />
+              {syncError}
+            </p>
+            <button
+              type="button"
+              onClick={manualSyncAll}
+              disabled={syncing}
+              className="text-[10px] text-red bg-white px-2 py-1 rounded border border-red/30 font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className="w-3 h-3" />
+              Retry
+            </button>
+          </div>
         </div>
       )}
 
@@ -1006,7 +1191,7 @@ export default function CollectPage() {
 }
 
 async function replaySubmission(
-  supabase: ReturnType<typeof createClient>,
+  supabase: ReturnType<typeof createPublicClient>,
   submission: Submission,
   edition: EditionData,
   _linkData: LinkData
@@ -1017,17 +1202,19 @@ async function replaySubmission(
     case 'paid_vendor_registration': {
       // Same atomic issuance used online, so an offline queue replay can never
       // create a duplicate or a gap in ticket numbers.
-      const ticket = await registerPaidVendorAtomic(supabase, {
-        token: submission.token,
-        editionId: edition.id,
-        editionName: edition.name,
-        answers,
-      });
+      const ticket = await withTimeout(
+        registerPaidVendorAtomic(supabase, {
+          token: submission.token,
+          editionId: edition.id,
+          editionName: edition.name,
+          answers,
+        }),
+        SYNC_TIMEOUT_MS,
+        'Issuing ticket'
+      );
       // Cache the issued ticket on this device so the vendor can reopen the
       // (now used) link and view/download the pass again.
-      try {
-        localStorage.setItem(`ticket_${submission.token}`, JSON.stringify(ticket));
-      } catch {}
+      safeStorageJsonSet(`ticket_${submission.token}`, ticket);
       break;
     }
 
@@ -1035,39 +1222,51 @@ async function replaySubmission(
       const phone = answers.phone || answers.phone_number || '';
       const contactName = answers.contact_name || answers.full_name || answers.name || '';
 
-      const matchedVendor = await findVendorByPhone(supabase, phone, edition.id);
+      const matchedVendor = await withTimeout(
+        findVendorByPhone(supabase, phone, edition.id),
+        SYNC_TIMEOUT_MS,
+        'Matching vendor'
+      );
 
       let vendorId: string;
       if (matchedVendor) {
         vendorId = matchedVendor.id;
       } else {
         const businessName = answers.business_name || '';
-        const { data: newVendor } = await supabase
-          .from('vendors')
-          .insert({
-            business_name: businessName || contactName || 'Unknown Vendor',
-            contact_name: contactName,
-            phone,
-            email: answers.email || '',
-            category: answers.business_category || '',
-            is_active: true,
-          })
-          .select();
+        const { data: newVendor } = await withTimeout(
+          supabase
+            .from('vendors')
+            .insert({
+              business_name: businessName || contactName || 'Unknown Vendor',
+              contact_name: contactName,
+              phone,
+              email: answers.email || '',
+              category: answers.business_category || '',
+              is_active: true,
+            })
+            .select(),
+          SYNC_TIMEOUT_MS,
+          'Creating vendor'
+        );
         if (!newVendor || newVendor.length === 0) throw new Error('Replay: failed to create vendor');
         vendorId = newVendor[0].id;
       }
 
       const { formId, questions } = await fetchFormMetaCached(supabase, 'vendor_data_collection');
 
-      const { error: resError } = await supabase.from('survey_responses').insert({
-        id: submission.id,
-        form_id: formId,
-        context_type: 'market_day',
-        context_id: edition.id,
-        vendor_id: vendorId,
-        source: 'link',
-        submitted_at: new Date().toISOString(),
-      });
+      const { error: resError } = await withTimeout(
+        supabase.from('survey_responses').insert({
+          id: submission.id,
+          form_id: formId,
+          context_type: 'market_day',
+          context_id: edition.id,
+          vendor_id: vendorId,
+          source: 'link',
+          submitted_at: new Date().toISOString(),
+        }),
+        SYNC_TIMEOUT_MS,
+        'Saving response'
+      );
 
       if (resError && resError.code !== '23505') {
         throw new Error('Replay: ' + resError.message);
@@ -1086,22 +1285,30 @@ async function replaySubmission(
           }
         }
         if (answersToInsert.length > 0) {
-          const { error: ansErr } = await supabase.from('survey_answers').insert(answersToInsert);
+          const { error: ansErr } = await withTimeout(
+            supabase.from('survey_answers').insert(answersToInsert),
+            SYNC_TIMEOUT_MS,
+            'Saving answers'
+          );
           if (ansErr && ansErr.code !== '23505') throw new Error('Replay: ' + ansErr.message);
         }
       }
 
       // Auto-create walk-in on replay too
-      const { error: replWalkErr } = await supabase.from('walkins').insert({
-        id: submission.id,
-        market_day_id: edition.id,
-        full_name: contactName,
-        phone,
-        email: answers.email || '',
-        business_type: answers.business_category || '',
-        age: answers.age ? parseInt(answers.age) : null,
-        recorded_at: new Date().toISOString(),
-      });
+      const { error: replWalkErr } = await withTimeout(
+        supabase.from('walkins').insert({
+          id: submission.id,
+          market_day_id: edition.id,
+          full_name: contactName,
+          phone,
+          email: answers.email || '',
+          business_type: answers.business_category || '',
+          age: answers.age ? parseInt(answers.age) : null,
+          recorded_at: new Date().toISOString(),
+        }),
+        SYNC_TIMEOUT_MS,
+        'Saving walk-in'
+      );
       if (replWalkErr && replWalkErr.code !== '23505') {
         console.error('Replay auto-walkin insert failed:', replWalkErr);
       }
@@ -1115,16 +1322,20 @@ async function replaySubmission(
       const businessType = answers.business_type || '';
       const age = answers.age ? parseInt(answers.age) : null;
 
-      const { error: walkinErr } = await supabase.from('walkins').insert({
-        id: submission.id,
-        market_day_id: edition.id,
-        full_name: fullName,
-        phone,
-        email,
-        business_type: businessType,
-        age,
-        recorded_at: new Date().toISOString(),
-      });
+      const { error: walkinErr } = await withTimeout(
+        supabase.from('walkins').insert({
+          id: submission.id,
+          market_day_id: edition.id,
+          full_name: fullName,
+          phone,
+          email,
+          business_type: businessType,
+          age,
+          recorded_at: new Date().toISOString(),
+        }),
+        SYNC_TIMEOUT_MS,
+        'Saving walk-in'
+      );
 
       if (walkinErr && walkinErr.code !== '23505') {
         throw new Error('Replay: ' + walkinErr.message);

@@ -112,6 +112,7 @@ import {
   DoorOpen,
   ShieldCheck,
   RefreshCw,
+  AlertCircle,
   ArrowUpDown,
   LayoutGrid,
   CalendarDays,
@@ -323,6 +324,7 @@ export default function Home() {
   const [vendors, setVendors] = useState<any[]>([]);
   const [walkins, setWalkins] = useState<any[]>([]);
   const [loadingVendors, setLoadingVendors] = useState(true);
+  const [bootTimedOut, setBootTimedOut] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Paid Vendors states
@@ -2552,6 +2554,14 @@ export default function Home() {
     setMounted(true);
   }, []);
 
+  // Never leave the admin shell on "Synchronizing System Data" forever. If auth
+  // or the first data query stalls (iOS Safari, private browsing, a dropped
+  // network handover), surface a retry screen after 20 seconds.
+  useEffect(() => {
+    const timer = setTimeout(() => setBootTimedOut(true), 20_000);
+    return () => clearTimeout(timer);
+  }, []);
+
   // Listen for form builder navigation from Quick Entry forms
   useEffect(() => {
     const handler = (e: Event) => {
@@ -2615,7 +2625,7 @@ export default function Home() {
     setMergeProposals(proposals);
   }, [vendors]);
 
-  if (!mounted || loadingVendors) {
+  if (!mounted || (loadingVendors && !bootTimedOut)) {
     return (
       <div className="min-h-dvh bg-bg flex flex-col items-center justify-center space-y-4 select-none">
         <div className="relative w-12 h-12">
@@ -2625,6 +2635,31 @@ export default function Home() {
         <div className="text-center">
           <h2 className="text-xs font-bold text-text-primary uppercase tracking-wider">Synchronizing System Data</h2>
           <p className="text-[10px] text-text-secondary mt-1">Connecting to secure operations environment...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (loadingVendors && bootTimedOut) {
+    return (
+      <div className="min-h-dvh bg-bg flex flex-col items-center justify-center p-6 text-center select-none">
+        <div className="bg-white border border-border rounded-xl max-w-md w-full p-8 shadow-modal">
+          <div className="w-14 h-14 bg-red/10 border border-red/20 rounded-full flex items-center justify-center mx-auto mb-4 text-red">
+            <AlertCircle className="w-7 h-7" />
+          </div>
+          <h2 className="text-sm font-bold text-text-primary mb-1">Could not synchronize</h2>
+          <p className="text-xs text-text-secondary leading-relaxed mb-5">
+            The app could not finish connecting. Check your internet connection, then retry.
+            If this keeps happening, reopen this page with <span className="font-mono">?debug=1</span> to see the error details.
+          </p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="inline-flex items-center gap-2 rounded-md bg-accent px-4 py-2 text-xs font-bold text-white cursor-pointer"
+          >
+            <RefreshCw className="w-4 h-4" />
+            Retry
+          </button>
         </div>
       </div>
     );

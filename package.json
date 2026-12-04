@@ -2,6 +2,13 @@
   "name": "quonnect-data-system-app",
   "version": "0.1.0",
   "private": true,
+  "browserslist": [
+    "ios >= 14",
+    "safari >= 14",
+    "chrome >= 87",
+    "firefox >= 78",
+    "edge >= 88"
+  ],
   "scripts": {
     "dev": "next dev",
     "build": "next build",

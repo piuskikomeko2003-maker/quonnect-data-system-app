@@ -4,6 +4,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import type { UserRole, UserProfile } from '@/lib/auth/permissions';
 import { ROLE_LABELS, isApproved as checkApproved } from '@/lib/auth/permissions';
+import { fetchWithTimeout } from '@/lib/async';
 
 export function extractUserName(
   userMetadata?: Record<string, any>,
@@ -86,7 +87,12 @@ export function useAuth(): CurrentUser & {
 
   const fetchProfile = useCallback(async () => {
     try {
-      const res = await fetch('/api/auth/profile', { credentials: 'include' });
+      const res = await fetchWithTimeout(
+        '/api/auth/profile',
+        { credentials: 'include' },
+        15_000,
+        'Loading your profile'
+      );
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
         throw new Error(errData.error || `HTTP ${res.status}`);

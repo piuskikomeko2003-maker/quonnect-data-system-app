@@ -5,6 +5,11 @@ import { createClient } from '@/lib/supabase/client';
 import { isTestEdition } from '@/lib/editions';
 import { useAuth } from '@/hooks/useAuth';
 import {
+  safeStorageJsonGet,
+  safeStorageJsonSet,
+  safeStorageRemove,
+} from '@/lib/safeStorage';
+import {
   canAccessSection as checkSectionAccess,
   canManageSection as checkSectionManage,
   type RegionSectionKey,
@@ -97,10 +102,10 @@ export const RegionProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (!regionForEditions) {
           // Manager has no region assigned — never keep a stale workspace.
           if (activeRegion) setActiveRegion(null);
-          localStorage.removeItem('activeRegion');
+          safeStorageRemove('activeRegion');
         } else if (activeRegion?.id !== regionForEditions.id) {
           setActiveRegion(regionForEditions as Region);
-          localStorage.setItem('activeRegion', JSON.stringify(regionForEditions));
+          safeStorageJsonSet('activeRegion', regionForEditions);
         }
       }
 
@@ -126,10 +131,10 @@ export const RegionProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         setEditions(mappedEditions);
 
         // Keep activeEdition synced or set default
-        const savedEdition = localStorage.getItem('activeEdition');
+        const savedEdition = safeStorageJsonGet<{ id: string }>('activeEdition');
         if (savedEdition) {
           try {
-            const parsedEdition = JSON.parse(savedEdition);
+            const parsedEdition = savedEdition;
             const found = mappedEditions.find(e => e.id === parsedEdition.id);
             if (found) {
               setActiveEdition(found);
@@ -137,9 +142,9 @@ export const RegionProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               const fallback = mappedEditions.find(e => e.is_active) || mappedEditions[0] || null;
               setActiveEdition(fallback);
               if (fallback) {
-                localStorage.setItem('activeEdition', JSON.stringify(fallback));
+                safeStorageJsonSet('activeEdition', fallback);
               } else {
-                localStorage.removeItem('activeEdition');
+                safeStorageRemove('activeEdition');
               }
             }
           } catch (e) {
@@ -149,7 +154,7 @@ export const RegionProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         } else if (mappedEditions.length > 0) {
           const activeOrFirst = mappedEditions.find(e => e.is_active) || mappedEditions[0];
           setActiveEdition(activeOrFirst);
-          localStorage.setItem('activeEdition', JSON.stringify(activeOrFirst));
+          safeStorageJsonSet('activeEdition', activeOrFirst);
         } else {
           setActiveEdition(null);
         }
@@ -166,15 +171,8 @@ export const RegionProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // Load from localStorage on mount
   useEffect(() => {
-    const savedRegion = localStorage.getItem('activeRegion');
-    if (savedRegion) {
-      try {
-        const parsedRegion = JSON.parse(savedRegion);
-        setActiveRegion(parsedRegion);
-      } catch (e) {
-        console.error(e);
-      }
-    }
+    const parsedRegion = safeStorageJsonGet<Region>('activeRegion');
+    if (parsedRegion) setActiveRegion(parsedRegion);
     setLoadingRegions(false);
   }, []);
 
@@ -188,8 +186,8 @@ export const RegionProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (isManager && region.id !== managedRegionId) return;
     setActiveRegion(region);
     setActiveEdition(null);
-    localStorage.setItem('activeRegion', JSON.stringify(region));
-    localStorage.removeItem('activeEdition');
+    safeStorageJsonSet('activeRegion', region);
+    safeStorageRemove('activeEdition');
   };
 
   const canAccessSection = (section: RegionSectionKey) =>
@@ -200,9 +198,9 @@ export const RegionProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const handleSetActiveEdition = (edition: Edition | null) => {
     setActiveEdition(edition);
     if (edition) {
-      localStorage.setItem('activeEdition', JSON.stringify(edition));
+      safeStorageJsonSet('activeEdition', edition);
     } else {
-      localStorage.removeItem('activeEdition');
+      safeStorageRemove('activeEdition');
     }
   };
 
