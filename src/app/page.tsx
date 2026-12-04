@@ -2679,9 +2679,24 @@ export default function Home() {
       const amountPaid = answers.amount_paid ? parseFloat(answers.amount_paid) : 0;
       const paymentStatus = answers.payment_status || 'paid';
 
+      // Only issue tickets for the day(s) the operator explicitly selected in
+      // the Quick Entry panel. Multi-day editions must never silently fall back
+      // to "all days" — that would hand a Day 1-only vendor a Day 2 pass too.
+      const selectedDayIds =
+        editionDays.length > 1
+          ? sortDays(editionDays)
+              .map((day) => day.id)
+              .filter((id) => selectedLinkDayIds.includes(id))
+          : [];
+
+      if (editionDays.length > 1 && selectedDayIds.length === 0) {
+        addToast("Choose at least one paid day for this vendor.", "error");
+        throw new Error("No paid day selected");
+      }
+
       // Atomic per-edition allocation shared with the single-use link flow.
       // Guarantees a unique, sequential ticket even if several admins register
-      // vendors at the same moment. Multi-day editions default to all days.
+      // vendors at the same moment.
       const { data: rpcData, error: rpcError } = await supabase.rpc('register_paid_vendor_admin_multi', {
         p_edition_id: activeEdition.id,
         p_phone: phone,
@@ -2691,7 +2706,7 @@ export default function Home() {
         p_email: answers.email || '',
         p_amount_paid: Number.isFinite(amountPaid) ? amountPaid : 0,
         p_payment_status: paymentStatus,
-        p_day_ids: null,
+        p_day_ids: editionDays.length > 1 ? selectedDayIds : null,
       });
 
       if (rpcError) throw new Error(rpcError.message);

@@ -245,7 +245,7 @@ export const QuickEntryPanel: React.FC<QuickEntryPanelProps> = ({
                 Days this vendor paid for
               </p>
               <p className="text-[10px] text-text-secondary mt-0.5">
-                Tap the day cards to include them. Stored on the link and read by the server — the vendor cannot change it.
+                Tap the day cards to include them. Applies to quick entry registration and generated links — the vendor cannot change it.
               </p>
             </div>
 
@@ -311,10 +311,10 @@ export const QuickEntryPanel: React.FC<QuickEntryPanelProps> = ({
               aria-live="polite"
             >
               {selectedDays.length === 0
-                ? 'No days selected — choose at least one day before generating a link.'
+                ? 'No days selected — choose at least one day before registering or generating a link.'
                 : selectedDays.length === 1
-                ? `This link is for ${selectedSummary} only — 1 ticket will be issued.`
-                : `This link covers ${selectedSummary} — ${selectedDays.length} tickets will be issued.`}
+                ? `Quick entry and links for ${selectedSummary} only — 1 ticket will be issued.`
+                : `Quick entry and links cover ${selectedSummary} — ${selectedDays.length} tickets will be issued.`}
             </div>
 
             <div className="flex items-center gap-2">
