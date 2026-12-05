@@ -27,6 +27,17 @@ test('migration adds void metadata, audit table and a delete guard', () => {
   assert.match(sql, /CREATE OR REPLACE FUNCTION public\.prevent_paid_registration_hard_delete/);
   assert.match(sql, /OLD\.payment_status IN \('paid', 'voided'\)/);
   assert.match(sql, /Void it instead so its ticket numbers stay accountable/);
+  // The status CHECK must allow 'voided' or every void attempt fails.
+  assert.match(sql, /vendor_registrations_payment_status_check/);
+  assert.match(sql, /'voided'/);
+});
+
+test('repair migration allows the voided payment status', () => {
+  const sql = read('supabase/migrations/fix_vendor_registration_void_status.sql');
+
+  assert.match(sql, /DROP CONSTRAINT IF EXISTS vendor_registrations_payment_status_check/);
+  assert.match(sql, /ADD CONSTRAINT vendor_registrations_payment_status_check/);
+  assert.match(sql, /'voided'/);
 });
 
 test('void API calls the server-only RPC and exposes the audit log', () => {
@@ -44,8 +55,11 @@ test('paid vendor action voids instead of deleting the registration', () => {
   assert.match(page, /handleVoidPaidVendor/);
   assert.match(page, /\/api\/vendors\/registrations\/void/);
   assert.doesNotMatch(page, /handleDeletePaidVendor/);
-  // The delete-vendor path must refuse paid registrations before deleting.
-  assert.match(page, /has paid registration records\. Deleting the vendor is blocked/);
+  // The delete-vendor path must never hard-delete a paid registration; it
+  // offers the same skip (void) action instead.
+  assert.match(page, /Instead of deleting, skip this vendor/);
+  assert.match(page, /activePaidRegs/);
+  assert.match(page, /body: JSON\.stringify\(\{ registration_id: reg\.id, reason \}\)/);
 });
 
 test('voided rows are hidden from paid lists and the paid total', () => {

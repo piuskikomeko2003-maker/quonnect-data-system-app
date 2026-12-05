@@ -25,6 +25,20 @@ ALTER TABLE public.vendor_registrations
   ADD COLUMN IF NOT EXISTS voided_by UUID,
   ADD COLUMN IF NOT EXISTS void_reason TEXT;
 
+-- The original status CHECK did not include 'voided', which made the void RPC
+-- below fail on every call. Keep the full status list here so fresh installs
+-- work without a second migration.
+ALTER TABLE public.vendor_registrations
+  DROP CONSTRAINT IF EXISTS vendor_registrations_payment_status_check;
+
+ALTER TABLE public.vendor_registrations
+  ADD CONSTRAINT vendor_registrations_payment_status_check
+  CHECK (
+    payment_status = ANY (
+      ARRAY['unpaid', 'partial', 'paid', 'pending', 'waived', 'voided']::text[]
+    )
+  );
+
 CREATE INDEX IF NOT EXISTS idx_vendor_registrations_voided
   ON public.vendor_registrations (market_day_id, voided_at);
 

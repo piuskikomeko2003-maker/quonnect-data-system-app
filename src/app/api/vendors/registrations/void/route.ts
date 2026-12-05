@@ -56,7 +56,20 @@ export async function POST(request: NextRequest) {
         return NextResponse.json(
           {
             error:
-              "Voiding is not installed yet. Run 'supabase/migrations/add_vendor_registration_voiding.sql' in the Supabase SQL editor, then retry.",
+              "Skipping (voiding) is not installed yet. Run 'supabase/migrations/add_vendor_registration_voiding.sql' in the Supabase SQL editor, then retry.",
+            migrationRequired: true,
+          },
+          { status: 400 }
+        );
+      }
+      // Older installs added the void RPC but never updated the payment_status
+      // CHECK constraint, so the UPDATE fails with a check violation. Point at
+      // the repair migration instead of showing a raw Postgres error.
+      if (error.code === '23514') {
+        return NextResponse.json(
+          {
+            error:
+              "Skipping is installed but the database still rejects the 'voided' status. Run 'supabase/migrations/fix_vendor_registration_void_status.sql' in the Supabase SQL editor, then retry.",
             migrationRequired: true,
           },
           { status: 400 }

@@ -1351,18 +1351,53 @@ export default function Home() {
     const supabase = createClient();
     if (!supabase) return;
     try {
-      // Paid registrations must be voided, never deleted: deleting them removes
-      // their ticket rows and leaves permanent gaps in the ticket sequence.
-      const { data: paidRegs } = await supabase
+      // Paid registrations are never hard-deleted: deleting them removes their
+      // ticket rows and leaves permanent gaps in the ticket sequence. Offer the
+      // same "skip" (void) action used on the Paid Vendors list instead.
+      const { data: blockingRegs, error: regError } = await supabase
         .from('vendor_registrations')
-        .select('id, payment_status')
+        .select('id, payment_status, market_day_id')
         .eq('vendor_id', vendor.id)
-        .in('payment_status', ['paid', 'voided'])
-        .limit(1);
-      if ((paidRegs || []).length > 0) {
-        window.alert(
-          `"${label}" has paid registration records. Deleting the vendor is blocked so their ticket numbers stay accountable. Void the paid registration from Paid Vendors instead.`
+        .in('payment_status', ['paid', 'voided']);
+      if (regError) throw regError;
+
+      if ((blockingRegs || []).length > 0) {
+        const activePaidRegs = activeEdition?.id
+          ? (blockingRegs || []).filter(
+              (r: any) => r.payment_status === 'paid' && r.market_day_id === activeEdition.id
+            )
+          : (blockingRegs || []).filter((r: any) => r.payment_status === 'paid');
+
+        if (activePaidRegs.length === 0) {
+          window.alert(
+            `"${label}" has paid or skipped registration history. Deleting the vendor would erase their ticket accountability, so it is blocked. Skip them from the Paid Vendors list for the relevant edition instead.`
+          );
+          return;
+        }
+
+        const editionLabel = activeEdition?.name || 'this edition';
+        const reason = window.prompt(
+          `"${label}" has a paid registration for ${editionLabel}.\n\nInstead of deleting, skip this vendor? Their ticket numbers stay reserved (no gaps), and they are removed from paid lists, stickers and check-in.\n\nEnter a reason (optional):`,
+          ''
         );
+        // null = cancel. Empty string = deliberate "no reason".
+        if (reason === null) return;
+
+        for (const reg of activePaidRegs) {
+          const res = await fetch('/api/vendors/registrations/void', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ registration_id: reg.id, reason }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data?.error || 'Failed to skip vendor');
+        }
+
+        addToast(`"${label}" skipped for ${editionLabel}. Ticket numbers were kept and logged.`, 'success');
+        fetchVendors();
+        fetchPaidVendors();
+        fetchOverviewCounts();
+        fetchOverviewMetrics();
         return;
       }
 
@@ -1436,7 +1471,7 @@ export default function Home() {
   const handleVoidPaidVendor = async (pv: { id: string; business_name?: string; contact_name?: string }) => {
     const label = pv.business_name || pv.contact_name || pv.id;
     const reason = window.prompt(
-      `Void paid vendor "${label}" for this edition?\n\nTheir ticket numbers stay reserved and an audit record is kept. Enter a reason (optional):`,
+      `Skip vendor "${label}" for this edition?\n\nThey disappear from paid lists, stickers and check-in. Their ticket numbers stay reserved and an audit record is kept. Enter a reason (optional):`,
       ''
     );
     // null = cancel. An empty string is a deliberate "no reason".
@@ -1448,13 +1483,13 @@ export default function Home() {
         body: JSON.stringify({ registration_id: pv.id, reason }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data?.error || 'Failed to void paid vendor');
-      addToast(`"${label}" voided. Ticket numbers were kept and logged.`, 'success');
+      if (!res.ok) throw new Error(data?.error || 'Failed to skip vendor');
+      addToast(`"${label}" skipped. Ticket numbers were kept and logged.`, 'success');
       fetchPaidVendors();
       fetchOverviewCounts();
       fetchOverviewMetrics();
     } catch (err: any) {
-      window.alert(`Failed to void paid vendor: ${err?.message || err}`);
+      window.alert(`Failed to skip vendor: ${err?.message || err}`);
     }
   };
 
@@ -5507,7 +5542,7 @@ export default function Home() {
                                     <td className="p-4 text-center" onClick={e => e.stopPropagation()}>
                                       <button
                                         onClick={() => handleVoidPaidVendor(pv)}
-                                        title="Void paid vendor (keeps ticket numbers and audit history)"
+                                        title="Skip vendor (removes from lists; keeps ticket numbers and audit history)"
                                         className="inline-flex items-center justify-center w-7 h-7 rounded-lg text-text-tertiary hover:text-amber-600 hover:bg-amber-50 border border-transparent hover:border-amber-200 transition-colors cursor-pointer"
                                       >
                                         <Ban className="w-4 h-4" />
